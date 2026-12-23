@@ -1,0 +1,111 @@
+name: Release upstream
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release
+
+env:
+  UPSTREAM: mattpjohnston/baro
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.upstream.outputs.sha }}
+      tag: ${{ steps.upstream.outputs.tag }}
+      new: ${{ steps.upstream.outputs.new }}
+    steps:
+      - id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          read -r sha date < <(gh api "repos/$UPSTREAM/commits/main" --jq '.sha + " " + .commit.committer.date[:10]')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          tag="$date-${sha:0:7}"
+          # List rather than view, so an API error fails the job instead of looking like "no release".
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')"
+          new=true
+          if grep -qxF -- "$tag" <<< "$tags"; then new=false; fi
+          printf '%s\n' "sha=$sha" "tag=$tag" "new=$new" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - name: Install upstream's pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev
+      - name: Build
+        # macOS: --no-default-features precompiles the Metal shaders.
+        run: cargo build --release --locked --workspace ${{ runner.os == 'macOS' && '--no-default-features' || '' }}
+      - name: Package
+        run: |
+          name="baro-$TAG-${{ matrix.target }}"
+          mkdir "$name"
+          ext=""; [ "$RUNNER_OS" != "Windows" ] || ext=".exe"
+          for bin in baro baro-gui barod; do cp "target/release/$bin$ext" "$name/"; done
+          cp README.md "$name/"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a "$name.zip" "$name" >/dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: baro-*.*z*
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.check.outputs.sha }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          sha256sum baro-* > SHA256SUMS
+          gh release create "$TAG" baro-* SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" --latest \
+            --notes "Unofficial, unreviewed build of [$UPSTREAM@${SHA:0:7}](https://github.com/$UPSTREAM/commit/$SHA). The source archives below contain only this repository's build workflow; get baro's source from that commit."
