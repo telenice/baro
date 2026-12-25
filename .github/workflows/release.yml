@@ -1,8 +1,9 @@
 name: Release upstream
 
 on:
-  schedule:
-    - cron: "17 5 * * *"
+  # On hold: uncomment to resume daily releases.
+  # schedule:
+  #   - cron: "17 5 * * *"
   workflow_dispatch:
 
 permissions:
