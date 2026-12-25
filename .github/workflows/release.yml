@@ -16,6 +16,8 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       sha: ${{ steps.upstream.outputs.sha }}
       tag: ${{ steps.upstream.outputs.tag }}
@@ -30,10 +32,25 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           tag="$date-${sha:0:7}"
           # List rather than view, so an API error fails the job instead of looking like "no release".
-          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')"
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')"
           new=true
           if grep -qxF -- "$tag" <<< "$tags"; then new=false; fi
           printf '%s\n' "sha=$sha" "tag=$tag" "new=$new" | tee -a "$GITHUB_OUTPUT"
+      - name: Create draft release
+        if: steps.upstream.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.upstream.outputs.sha }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Drafts left by failed runs; kept until now so "Re-run failed jobs" can still finish them.
+          drafts="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft and .author.login == "github-actions[bot]") | .id')"
+          for id in $drafts; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; done
+          gh release create "$TAG" --draft --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "Unofficial, unreviewed build of [$UPSTREAM@${SHA:0:7}](https://github.com/$UPSTREAM/commit/$SHA). The source archives below contain only this repository's build workflow; get baro's source from that commit."
 
   build:
     name: Build (${{ matrix.target }})
@@ -46,6 +63,8 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
           - { os: macos-latest, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     defaults:
       run:
         shell: bash
@@ -84,11 +103,10 @@ jobs:
           else
             tar czf "$name.tar.gz" "$name"
           fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: baro-*.*z*
-          if-no-files-found: error
+      - name: Upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" baro-"$TAG"-*.*z* --repo "$GITHUB_REPOSITORY" --clobber
 
   release:
     needs: [check, build]
@@ -96,16 +114,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          merge-multiple: true
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ needs.check.outputs.sha }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.check.outputs.tag }}
         run: |
+          gh release download "$TAG" --pattern 'baro-*'
           sha256sum baro-* > SHA256SUMS
-          gh release create "$TAG" baro-* SHA256SUMS --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$TAG" --latest \
-            --notes "Unofficial, unreviewed build of [$UPSTREAM@${SHA:0:7}](https://github.com/$UPSTREAM/commit/$SHA). The source archives below contain only this repository's build workflow; get baro's source from that commit."
+          gh release upload "$TAG" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false --latest
